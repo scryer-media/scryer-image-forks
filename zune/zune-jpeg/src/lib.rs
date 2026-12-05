@@ -186,6 +186,7 @@ pub mod idct;
 mod marker;
 mod mcu;
 mod mcu_prog;
+mod mcu_prog_band;
 mod misc;
 mod sample;
 mod sink;

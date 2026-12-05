@@ -109,6 +109,7 @@ macro_rules! decode_huff {
 /// A `BitStream` struct, a bit by bit reader with super powers
 ///
 #[rustfmt::skip]
+#[derive(Clone)]
 pub(crate) struct BitStream {
     /// A MSB type buffer that is used for some certain operations
     pub buffer:              u64,

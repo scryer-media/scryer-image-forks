@@ -165,6 +165,15 @@ pub struct JpegDecoder<T> {
     pub(crate) extended_xmp_segments: Vec<ExtendedXmpSegment>,
     /// See `set_refuse_truncated`.
     pub(crate) refuse_truncated: bool,
+    /// See `set_progressive_bands`.
+    pub(crate) progressive_bands: bool,
+    /// Tests: `Some(true)` takes the band path whenever the frame's layout
+    /// allows it (skipping the memory rule), `Some(false)` never does.
+    #[cfg(test)]
+    pub(crate) band_mode: Option<bool>,
+    /// Tests: the last progressive decode took the band path.
+    #[cfg(test)]
+    pub(crate) band_used: bool,
 }
 
 impl<T> JpegDecoder<T>
@@ -215,6 +224,11 @@ where
             coeff:             1,
             extended_xmp_segments: vec![],
             refuse_truncated:  false,
+            progressive_bands: true,
+            #[cfg(test)]
+            band_mode:         None,
+            #[cfg(test)]
+            band_used:         false,
         }
     }
     /// Decode a buffer already in memory
@@ -373,6 +387,25 @@ where
     #[must_use]
     pub const fn refuse_truncated(&self) -> bool {
         self.refuse_truncated
+    }
+
+    /// Let `decode_rows` decode a progressive image band by band: two passes
+    /// over its scans, holding a small map of the coefficients and one MCU
+    /// row of them instead of the whole image's coefficient planes. On by
+    /// default. It applies only with
+    /// [`set_refuse_truncated`](Self::set_refuse_truncated) on, and only to
+    /// images large enough for it to hold less; the pixels are the same
+    /// either way. Off, every progressive image is decoded with its whole
+    /// planes: faster, more memory. Baseline images and `decode_into` are
+    /// unaffected.
+    pub fn set_progressive_bands(&mut self, yes: bool) {
+        self.progressive_bands = yes;
+    }
+
+    /// Whether [`set_progressive_bands`](Self::set_progressive_bands) is on.
+    #[must_use]
+    pub const fn progressive_bands(&self) -> bool {
+        self.progressive_bands
     }
     fn reassemble_extended_xmp(&mut self) {
         if self.extended_xmp_segments.is_empty() {

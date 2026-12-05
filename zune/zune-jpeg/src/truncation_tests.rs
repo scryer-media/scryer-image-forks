@@ -80,13 +80,34 @@ fn into(b: &[u8], o: DecoderOptions, refuse: bool) -> Result<Vec<u8>, DecodeErro
     Ok(out)
 }
 
-/// The rows handed over, and the result.
+/// The rows handed over, and the result. A progressive image goes through
+/// both the band path and the whole-plane path, which must agree.
 fn rows(b: &[u8], o: DecoderOptions, refuse: bool) -> (Vec<u8>, Result<(), DecodeErrors>) {
-    let mut d = JpegDecoder::new_with_options(ZCursor::new(b), o);
-    d.set_refuse_truncated(refuse);
-    let mut out = Vec::new();
-    let r = d.decode_rows(&mut |r| out.extend_from_slice(r));
+    let run = |mode: Option<bool>| {
+        let mut d = JpegDecoder::new_with_options(ZCursor::new(b), o);
+        d.set_refuse_truncated(refuse);
+        d.band_mode = mode;
+        let mut out = Vec::new();
+        let r = d.decode_rows(&mut |r| out.extend_from_slice(r));
+        (out, r, d.band_used)
+    };
+    let (out, r, _) = run(Some(false));
+    let (band, band_r, used) = run(Some(true));
+    if used {
+        assert_eq!(band, out, "band rows differ from whole-plane rows");
+        assert_eq!(format!("{band_r:?}"), format!("{r:?}"), "band result differs from whole-plane result");
+    }
     (out, r)
+}
+
+/// Whether `decode_rows` with truncated images refused takes the band
+/// path when allowed to.
+fn takes_bands(b: &[u8], o: DecoderOptions) -> bool {
+    let mut d = JpegDecoder::new_with_options(ZCursor::new(b), o);
+    d.set_refuse_truncated(true);
+    d.band_mode = Some(true);
+    let _ = d.decode_rows(&mut |_| {});
+    d.band_used
 }
 
 /// Byte ranges of each scan: (SOS marker, first entropy byte, the byte after
@@ -308,6 +329,81 @@ fn rows_handed_over_before_any_cut_are_the_complete_images_rows() {
         let how = format!("cut at {cut} of {start}..{end}");
         assert_refused(name, &format!("{how}, no EOI"), &b[..cut], Some(b));
         assert_refused(name, &format!("{how}, then EOI"), &with_eoi(&b[..cut]), Some(b));
+    }
+}
+
+/// The progressive fixtures go through the band path when allowed to (so
+/// `rows` compares it with the whole-plane path), and not by default: their
+/// planes are smaller than the band path's worst case.
+#[test]
+fn progressive_rows_take_the_band_path() {
+    for &(name, b) in PROGRESSIVE.iter().chain(&ONE_MCU[2..]) {
+        for o in ways() {
+            assert!(takes_bands(b, o), "{}", label(name, "complete", o));
+            let mut d = JpegDecoder::new_with_options(ZCursor::new(b), o);
+            d.set_refuse_truncated(true);
+            d.decode_rows(&mut |_| {}).unwrap();
+            assert!(!d.band_used, "{}: band path by default", label(name, "complete", o));
+        }
+    }
+    for (name, b) in [("PROG_1X1_2X2_1X1", crate::rows_tests::PROG_1X1_2X2_1X1)] {
+        for o in ways() {
+            assert!(takes_bands(b, o), "{}", label(name, "complete", o));
+        }
+    }
+}
+
+/// With progressive bands off, `decode_rows` never takes the band path,
+/// even where it would be forced, and hands over the same rows and result
+/// as with them on, for complete images and for images cut short.
+#[test]
+fn progressive_bands_off_never_takes_the_band_path() {
+    let run = |b: &[u8], o: DecoderOptions, bands: bool| {
+        let mut d = JpegDecoder::new_with_options(ZCursor::new(b), o);
+        d.set_refuse_truncated(true);
+        d.set_progressive_bands(bands);
+        d.band_mode = Some(true);
+        let mut out = Vec::new();
+        let r = d.decode_rows(&mut |r| out.extend_from_slice(r));
+        (out, format!("{r:?}"), d.band_used)
+    };
+    let images = PROGRESSIVE
+        .iter()
+        .chain(&ONE_MCU[2..])
+        .copied()
+        .chain([("PROG_1X1_2X2_1X1", crate::rows_tests::PROG_1X1_2X2_1X1)]);
+    for (name, b) in images {
+        for o in ways() {
+            for (what, cut) in [("complete", b.len()), ("cut", b.len() * 2 / 3)] {
+                let b = &b[..cut];
+                let (on, on_r, on_used) = run(b, o, true);
+                let (off, off_r, off_used) = run(b, o, false);
+                assert!(!off_used, "{}: band path with bands off", label(name, what, o));
+                assert!(on_used || what == "cut", "{}: band path not taken", label(name, what, o));
+                assert_eq!(off, on, "{}: rows differ", label(name, what, o));
+                assert_eq!(off_r, on_r, "{}: result differs", label(name, what, o));
+            }
+        }
+    }
+    let d = JpegDecoder::new(ZCursor::new(PROGRESSIVE[0].1));
+    assert!(d.progressive_bands(), "bands are on by default");
+}
+
+/// Cut at every byte of a progressive image's data, both paths refuse it
+/// and hand over no row.
+#[test]
+fn progressive_cut_at_every_byte_is_refused() {
+    for &(name, b) in PROGRESSIVE.iter().chain(&ONE_MCU[2..]) {
+        let s = scans(b);
+        let (start, end) = (s[0].1, s[s.len() - 1].2);
+        for cut in start..end {
+            let how = format!("cut at {cut} of {start}..{end}");
+            assert_refused(name, &format!("{how}, no EOI"), &b[..cut], Some(b));
+            // A cut between scans with EOI after it is a coarser image.
+            if s.iter().any(|&(_, d, e)| (d..e).contains(&cut)) {
+                assert_refused(name, &format!("{how}, then EOI"), &with_eoi(&b[..cut]), Some(b));
+            }
+        }
     }
 }
 
