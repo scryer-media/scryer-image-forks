@@ -1,0 +1,3 @@
+[workspace]
+members = ["zune-jpeg", "zune-core"]
+resolver = "2"
