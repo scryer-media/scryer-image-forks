@@ -12,7 +12,7 @@ use super::*;
 use crate::context::*;
 use crate::encoder::*;
 use crate::frame::*;
-use crate::lrf::{IntegralImageBuffer, SOLVE_IMAGE_SIZE};
+use crate::lrf::IntegralImageBuffer;
 use crate::mc::MotionVector;
 use crate::me::FrameMEStats;
 use crate::me::WriteGuardMEStats;
@@ -173,8 +173,10 @@ impl<'a, T: Pixel> TileStateMut<'a, T> {
         sb_width,
         sb_height,
       ),
+      // Empty frame stats (a still picture) give the tile no views at all.
       me_stats: frame_me_stats
         .iter_mut()
+        .filter(|fmvs| fmvs.cols != 0)
         .map(|fmvs| {
           TileMEStatsMut::new(
             fmvs,
@@ -189,8 +191,9 @@ impl<'a, T: Pixel> TileStateMut<'a, T> {
         width >> MI_SIZE_LOG2,
         height >> MI_SIZE_LOG2,
       ),
-      integral_buffer: IntegralImageBuffer::zeroed(SOLVE_IMAGE_SIZE),
-      inter_compound_buffers: InterCompoundBuffers::default(),
+      // `encode_tile` allocates these for the tile it encodes.
+      integral_buffer: IntegralImageBuffer::zeroed(0),
+      inter_compound_buffers: InterCompoundBuffers::empty(),
     }
   }
 

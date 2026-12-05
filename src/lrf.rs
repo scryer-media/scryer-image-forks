@@ -1099,7 +1099,7 @@ pub fn sgrproj_solve<T: Pixel>(
 fn wiener_stripe_filter<T: Pixel>(
   coeffs: [[i8; 3]; 2], fi: &FrameInvariants<T>, crop_w: usize, crop_h: usize,
   stripe_w: usize, stripe_h: usize, stripe_x: usize, stripe_y: isize,
-  cdeffed: &Plane<T>, deblocked: &Plane<T>, out: &mut Plane<T>,
+  cdeffed: &Plane<T>, deblocked: &Plane<T>, out: &mut Plane<T>, out_y: isize,
 ) {
   let bit_depth = fi.sequence.bit_depth;
   let round_h = if bit_depth == 12 { 5 } else { 3 };
@@ -1147,8 +1147,9 @@ fn wiener_stripe_filter<T: Pixel>(
     },
   ) as usize;
 
+  // `out` holds rows from `out_y` of the frame onwards.
   let mut out_slice =
-    out.mut_slice(PlaneOffset { x: 0, y: start_yi as isize });
+    out.mut_slice(PlaneOffset { x: 0, y: start_yi as isize - out_y });
 
   for xi in stripe_x..stripe_x + stripe_w {
     let n = cmp::min(7, crop_w as isize + 3 - xi as isize);
@@ -1483,7 +1484,6 @@ impl RestorationState {
     &mut self, out: &mut Frame<T>, pre_cdef: &Frame<T>,
     fi: &FrameInvariants<T>,
   ) {
-    let cdeffed = out.clone();
     let planes =
       if fi.sequence.chroma_sampling == Cs400 { 1 } else { MAX_PLANES };
 
@@ -1505,6 +1505,19 @@ impl RestorationState {
       let ydec = out.planes[pli].cfg.ydec;
       let crop_w = (fi.width + (1 << xdec >> 1)) >> xdec;
       let crop_h = (fi.height + (1 << ydec >> 1)) >> ydec;
+      // A stripe reads CDEF output only from its own rows. The frame stays
+      // the CDEF output while a stripe is filtered into this buffer, and
+      // the units the stripe filtered are copied back before the next
+      // stripe starts.
+      let cfg = out.planes[pli].cfg.clone();
+      let mut stripe_out =
+        Plane::<T>::new(cfg.width, 64 >> ydec, xdec, ydec, cfg.xpad, 0);
+      debug_assert_eq!(stripe_out.cfg.stride, cfg.stride);
+      debug_assert_eq!(stripe_out.cfg.xorigin, cfg.xorigin);
+      // (x, width, rows) of each unit of the stripe filtered into
+      // `stripe_out`.
+      let mut filtered: Vec<(usize, usize, usize)> =
+        Vec::with_capacity(rp.cfg.cols);
 
       for si in 0..stripe_n {
         let (stripe_start_y, stripe_size) = if si == 0 {
@@ -1517,6 +1530,7 @@ impl RestorationState {
             (64 >> ydec).min(crop_h - start),
           )
         };
+        filtered.clear();
 
         // horizontally, go rdu-by-rdu
         for rux in 0..rp.cfg.cols {
@@ -1536,10 +1550,16 @@ impl RestorationState {
                 stripe_size,
                 x,
                 stripe_start_y,
-                &cdeffed.planes[pli],
+                &out.planes[pli],
                 &pre_cdef.planes[pli],
-                &mut out.planes[pli],
+                &mut stripe_out,
+                stripe_start_y,
               );
+              filtered.push((
+                x,
+                size,
+                stripe_size.min(crop_h - stripe_start_y as usize),
+              ));
             }
             RestorationFilter::Sgrproj { set, xqd } => {
               if !fi.sequence.enable_cdef {
@@ -1553,7 +1573,7 @@ impl RestorationState {
                 (crop_h as isize - stripe_start_y) as usize,
                 size,
                 stripe_size,
-                &cdeffed.planes[pli]
+                &out.planes[pli]
                   .slice(PlaneOffset { x: x as isize, y: stripe_start_y }),
                 &pre_cdef.planes[pli]
                   .slice(PlaneOffset { x: x as isize, y: stripe_start_y }),
@@ -1565,19 +1585,29 @@ impl RestorationState {
                 fi,
                 &stripe_filter_buffer,
                 STRIPE_IMAGE_STRIDE,
-                &cdeffed.planes[pli]
+                &out.planes[pli]
                   .slice(PlaneOffset { x: x as isize, y: stripe_start_y }),
-                &mut out.planes[pli].region_mut(Area::Rect {
+                &mut stripe_out.region_mut(Area::Rect {
                   x: x as isize,
-                  y: stripe_start_y,
+                  y: 0,
                   width: size,
                   height: stripe_size,
                 }),
               );
+              filtered.push((x, size, stripe_size));
             }
             RestorationFilter::None => {
               // do nothing
             }
+          }
+        }
+        let first = cfg.yorigin as isize + stripe_start_y;
+        for &(x, width, rows) in &filtered {
+          for r in 0..rows {
+            let from = r * cfg.stride + cfg.xorigin + x;
+            let to = (first as usize + r) * cfg.stride + cfg.xorigin + x;
+            out.planes[pli].data[to..to + width]
+              .copy_from_slice(&stripe_out.data[from..from + width]);
           }
         }
       }

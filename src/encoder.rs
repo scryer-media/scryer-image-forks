@@ -33,7 +33,8 @@ use crate::partition::PartitionType::*;
 use crate::partition::RefType::*;
 use crate::partition::*;
 use crate::predict::{
-  luma_ac, AngleDelta, IntraEdgeFilterParameters, IntraParam, PredictionMode,
+  luma_ac, AngleDelta, InterCompoundBuffers, IntraEdgeFilterParameters,
+  IntraParam, PredictionMode,
 };
 use crate::quantize::*;
 use crate::rate::{
@@ -473,8 +474,15 @@ impl<T: Pixel> FrameState<T> {
     let luma_width = frame.planes[0].cfg.width;
     let luma_height = frame.planes[0].cfg.height;
 
-    let hres = frame.planes[0].downsampled(fi.width, fi.height);
-    let qres = hres.downsampled(fi.width, fi.height);
+    // Only motion search reads the downscaled luma, and a still picture
+    // has none.
+    let (hres, qres) = if fi.sequence.still_picture {
+      (Plane::new(0, 0, 0, 0, 0, 0), Plane::new(0, 0, 0, 0, 0, 0))
+    } else {
+      let hres = frame.planes[0].downsampled(fi.width, fi.height);
+      let qres = hres.downsampled(fi.width, fi.height);
+      (hres, qres)
+    };
 
     Self {
       sb_size_log2: fi.sb_size_log2(),
@@ -492,7 +500,13 @@ impl<T: Pixel> FrameState<T> {
       deblock: Default::default(),
       segmentation: Default::default(),
       restoration: rs,
-      frame_me_stats: FrameMEStats::new_arc_array(fi.w_in_b, fi.h_in_b),
+      // A still picture is one key frame: no block is inter coded and no
+      // later frame reads these stats, so they stay empty.
+      frame_me_stats: if fi.sequence.still_picture {
+        FrameMEStats::new_arc_array(0, 0)
+      } else {
+        FrameMEStats::new_arc_array(fi.w_in_b, fi.h_in_b)
+      },
       enc_stats: Default::default(),
     }
   }
@@ -3470,6 +3484,10 @@ fn encode_tile<'a, T: Pixel>(
   fc: &'a mut CDFContext, blocks: &'a mut TileBlocksMut<'a>,
   inter_cfg: &InterConfig,
 ) -> (Vec<u8>, EncoderStats) {
+  // The tile's working buffers live only while it encodes, so tiles that
+  // wait for a thread hold none.
+  ts.integral_buffer = IntegralImageBuffer::zeroed(SOLVE_IMAGE_SIZE);
+  ts.inter_compound_buffers = InterCompoundBuffers::default();
   let mut enc_stats = EncoderStats::default();
   let mut w = WriterEncoder::new();
   let planes =
@@ -3667,6 +3685,8 @@ fn encode_tile<'a, T: Pixel>(
     ts.sbo.0.x,
     ts.sbo.0.y
   );
+  ts.integral_buffer = IntegralImageBuffer::zeroed(0);
+  ts.inter_compound_buffers = InterCompoundBuffers::empty();
   (w.done(), enc_stats)
 }
 

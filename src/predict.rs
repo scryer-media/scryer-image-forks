@@ -452,6 +452,13 @@ impl InterCompoundBuffers {
   }
 }
 
+impl InterCompoundBuffers {
+  /// No buffers; a tile that is not encoding holds these.
+  pub fn empty() -> Self {
+    Self { data: avec![0; 0].into_boxed_slice() }
+  }
+}
+
 impl Default for InterCompoundBuffers {
   fn default() -> Self {
     Self { data: avec![0; 2 * Self::BUFFER_SIZE].into_boxed_slice() }
