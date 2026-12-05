@@ -196,3 +196,5 @@ mod upsampler;
 mod worker;
 #[cfg(test)]
 mod rows_tests;
+#[cfg(test)]
+mod truncation_tests;

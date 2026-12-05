@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "zune-jpeg"
-version = "0.5.15+scryer.1"
+version = "0.5.15+scryer.2"
 dependencies = [
  "zune-core",
 ]

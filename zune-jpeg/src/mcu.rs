@@ -207,6 +207,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
         let mut pixels_written = 0;
         let mut grey_after_finish = false;
+        // Components that appeared in a scan, one bit each.
+        let mut covered = 0_u32;
+        let refuse = self.refuse_truncated;
 
         let is_hv = usize::from(self.is_interleaved);
         let upsampler_scratch_size = is_hv * self.components.iter().map(|x| x.width_stride).max().unwrap_or(0) * 8;
@@ -219,9 +222,15 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             );
 
             trace!("Decoding MCU width: {mcu_width}, height: {mcu_height}");
+            for &k in &self.z_order[..usize::from(self.num_scans)] {
+                covered |= 1 << (k & 31);
+            }
 
             for i in 0..mcu_height {
                 if stream.overread_by > 0 {
+                    if refuse {
+                        return Err(DecodeErrors::Truncated);
+                    }
                     // A whole buffer is greyed now and the scan-by-scan path
                     // below paints over it; rows wait for that path, then
                     // the rows it did not reach are greyed.
@@ -275,6 +284,15 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     )?
                 };
 
+                // The row was cut short, read past its data, or the scan
+                // ended before its last row.
+                if refuse
+                    && (stream.truncated()
+                        || (!matches!(terminate, McuContinuation::Ok) && i + 1 < mcu_height))
+                {
+                    return Err(DecodeErrors::Truncated);
+                }
+
                 // process that width up until it's impossible. This is faster than allocation the
                 // full components, which we skipped earlier.
                 if all_components_in_first_scan {
@@ -299,7 +317,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     McuContinuation::InterScanMarker(marker) => {
                         // Handle inter-scan markers (DHT/DQT/etc) uniformly here.
                         // This keeps all marker handling in the outer loop.
-                        if self.advance_to_next_sos(marker, &mut stream)? {
+                        if self.advance_to_next_sos(marker, &mut stream).map_err(|e| stream.refusal_if(refuse, e))? {
                             continue 'sos;
                         } else {
                             // Hit EOI
@@ -320,6 +338,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         }
 
         if !all_components_in_first_scan {
+            if refuse
+                && (stream.truncated() || covered.count_ones() as usize != self.components.len())
+            {
+                return Err(DecodeErrors::Truncated);
+            }
             self.finish_baseline_decoding(&progressive_mcus, mcu_width, pixels)?;
             if grey_after_finish {
                 pixels.fill_rest(0);
@@ -341,6 +364,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     trace!("Found marker {:?}", _m);
                 }
                 Err(_) => {
+                    if refuse {
+                        // the input ended before EOI
+                        return Err(DecodeErrors::Truncated);
+                    }
                     // ignore error
                 }
             }
@@ -604,6 +631,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                             len
                         } else {
                             // result.is_err()
+                            if self.refuse_truncated {
+                                return Err(stream.refusal(result.err().unwrap()));
+                            }
                             return if self.options.strict_mode() {
                                 Err(result.err().unwrap())
                             } else {
@@ -670,6 +700,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             }
 
             if stream.marker.is_some() && stream.bits_left == 0 {
+                // data units of this row are left undecoded
+                stream.cut |= j + 1 < scan_du_width || block_row + 1 < block_rows;
                 break 'rows;
             }
         }
@@ -742,6 +774,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 trace!("Found inter-scan marker {:?}", m);
                 return Ok(McuContinuation::InterScanMarker(m));
             } else {
+                if self.refuse_truncated {
+                    // the scan stops here, before its last data unit
+                    return Err(DecodeErrors::Truncated);
+                }
                 if self.options.strict_mode() {
                     return Err(DecodeErrors::Format(format!(
                         "Marker {m:?} found where not expected"

@@ -110,10 +110,17 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         let mut stream = BitStream::new_progressive(self.succ_low, self.spec_start, self.spec_end);
         stream.set_fast(self.options.use_unsafe());
 
+        let refuse = self.refuse_truncated;
+        // Components that had a first DC scan, one bit each.
+        let mut dc_covered = 0_u32;
+
         // there are multiple scans in the stream, this should resolve the first scan
         let result = self.parse_entropy_coded_data(&mut stream, &mut block);
 
         if result.is_err() {
+            if refuse {
+                return Err(stream.refusal(result.err().unwrap()));
+            }
             return if self.options.strict_mode() {
                 Err(result.err().unwrap())
             } else {
@@ -123,11 +130,18 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             };
         }
 
+        self.scan_done(&stream, &mut dc_covered)?;
+
         // extract marker
         let mut marker = stream
             .marker
             .take()
-            .ok_or(DecodeErrors::FormatStatic("Marker missing where expected"))?;
+            .ok_or(if refuse {
+                // the input ended after the first scan
+                DecodeErrors::Truncated
+            } else {
+                DecodeErrors::FormatStatic("Marker missing where expected")
+            })?;
 
         // if marker is EOI, we are done, otherwise continue scanning.
         //
@@ -151,6 +165,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     // Do not error out too fast, allows the decoder to continue as much as possible
                     // even after errors
                     if result.is_err() {
+                        if refuse {
+                            return Err(stream.refusal(result.err().unwrap()));
+                        }
                         return if self.options.strict_mode() {
                             Err(result.err().unwrap())
                         } else {
@@ -158,6 +175,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                             break 'eoi;
                         };
                     }
+                    self.scan_done(&stream, &mut dc_covered)?;
                     // extract marker, might either indicate end of image or we continue
                     // scanning(hence the continue statement to determine).
                     match get_marker(&mut self.stream, &mut stream) {
@@ -175,6 +193,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                             continue 'eoi;
                         }
                         Err(msg) => {
+                            if refuse {
+                                // the input ended before EOI
+                                return Err(stream.refusal(msg));
+                            }
                             if self.options.strict_mode() {
                                 return Err(msg);
                             }
@@ -196,6 +218,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     marker = marker_n;
                 }
                 Err(e) => {
+                    if refuse {
+                        // the input ended before EOI
+                        return Err(stream.refusal(e));
+                    }
                     if self.options.strict_mode() {
                         return Err(e);
                     }
@@ -208,7 +234,27 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             }
         }
 
+        if refuse
+            && (stream.truncated() || dc_covered.count_ones() as usize != self.components.len())
+        {
+            return Err(DecodeErrors::Truncated);
+        }
         self.finish_progressive_decoding(&block, pixels)
+    }
+
+    /// After a scan decoded without error: with truncated images refused,
+    /// stop if it read zero bits in place of data; note its components when
+    /// it was a first DC scan.
+    fn scan_done(&self, stream: &BitStream, covered: &mut u32) -> Result<(), DecodeErrors> {
+        if self.refuse_truncated && stream.truncated() {
+            return Err(DecodeErrors::Truncated);
+        }
+        if self.spec_start == 0 && self.succ_high == 0 {
+            for &k in &self.z_order[..usize::from(self.num_scans)] {
+                *covered |= 1 << (k & 31);
+            }
+        }
+        Ok(())
     }
 
     /// Reset progressive parameters

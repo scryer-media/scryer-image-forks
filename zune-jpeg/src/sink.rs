@@ -91,6 +91,14 @@ impl Sink<'_> {
         }
     }
 
+    /// Every byte (or every row) has been output.
+    pub(crate) fn complete(&self) -> bool {
+        match self {
+            Sink::Whole(w) => w.done >= w.buf.len(),
+            Sink::Rows(r) => r.rows_left == 0,
+        }
+    }
+
     /// End of a successful decode: whatever the stream did not reach is
     /// filled, so the whole image (or every row) has been output.
     pub(crate) fn finish(&mut self) {

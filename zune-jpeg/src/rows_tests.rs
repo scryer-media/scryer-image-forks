@@ -9,7 +9,7 @@ use zune_core::bytestream::ZCursor;
 use crate::JpegDecoder;
 
 /// A 17x33 4:2:0 baseline JPEG (synthetic pattern).
-const SMALL_420: &[u8] = &[
+pub(crate) const SMALL_420: &[u8] = &[
     0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
     0x00, 0x01, 0x00, 0x00, 0xFF, 0xDB, 0x00, 0x43, 0x00, 0x1B, 0x12, 0x14, 0x17, 0x14, 0x11, 0x1B,
     0x17, 0x16, 0x17, 0x1E, 0x1C, 0x1B, 0x20, 0x28, 0x42, 0x2B, 0x28, 0x25, 0x25, 0x28, 0x51, 0x3A,
@@ -119,7 +119,7 @@ fn rows_match_decode_on_the_intact_stream() {
 
 /// A 7x9 progressive JPEG with 1x1, 2x2, 1x1 sampling (synthetic pattern):
 /// the full-size component is not the first.
-const PROG_1X1_2X2_1X1: &[u8] = &[
+pub(crate) const PROG_1X1_2X2_1X1: &[u8] = &[
     0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
     0x00, 0x01, 0x00, 0x00, 0xFF, 0xDB, 0x00, 0x43, 0x00, 0x05, 0x03, 0x04, 0x04, 0x04, 0x03, 0x05,
     0x04, 0x04, 0x04, 0x05, 0x05, 0x05, 0x06, 0x07, 0x0C, 0x08, 0x07, 0x07, 0x07, 0x07, 0x0F, 0x0B,
@@ -172,7 +172,7 @@ fn progressive_with_the_full_size_component_second_decodes() {
 }
 
 /// A 17x9 baseline Adobe CMYK JPEG, sampled 2x2, 1x1, 1x1, 2x2 (synthetic pattern).
-const CMYK_ADOBE: &[u8] = &[
+pub(crate) const CMYK_ADOBE: &[u8] = &[
     0xFF, 0xD8, 0xFF, 0xEE, 0x00, 0x0E, 0x41, 0x64, 0x6F, 0x62, 0x65, 0x00, 0x64, 0x00, 0x00, 0x00,
     0x00, 0x00, 0xFF, 0xDB, 0x00, 0x43, 0x00, 0x03, 0x02, 0x02, 0x03, 0x02, 0x02, 0x03, 0x03, 0x03,
     0x03, 0x04, 0x03, 0x03, 0x04, 0x05, 0x08, 0x05, 0x05, 0x04, 0x04, 0x05, 0x0A, 0x07, 0x07, 0x06,
@@ -215,7 +215,7 @@ const CMYK_ADOBE: &[u8] = &[
 ];
 
 /// A 17x9 progressive Adobe YCCK JPEG, sampled 2x2, 1x1, 1x1, 2x2 (synthetic pattern).
-const YCCK_ADOBE: &[u8] = &[
+pub(crate) const YCCK_ADOBE: &[u8] = &[
     0xFF, 0xD8, 0xFF, 0xEE, 0x00, 0x0E, 0x41, 0x64, 0x6F, 0x62, 0x65, 0x00, 0x64, 0x00, 0x00, 0x00,
     0x00, 0x02, 0xFF, 0xDB, 0x00, 0x43, 0x00, 0x03, 0x02, 0x02, 0x03, 0x02, 0x02, 0x03, 0x03, 0x03,
     0x03, 0x04, 0x03, 0x03, 0x04, 0x05, 0x08, 0x05, 0x05, 0x04, 0x04, 0x05, 0x0A, 0x07, 0x07, 0x06,
@@ -614,5 +614,56 @@ fn use_unsafe_off_gives_the_same_pixels() {
         let on = same_full_output(b, zune_core::options::DecoderOptions::default());
         let off = same_full_output(b, zune_core::options::DecoderOptions::default().set_use_unsafe(false));
         assert_eq!(on, off);
+    }
+}
+
+#[test]
+fn refusing_truncated_images_refuses_every_filled_stream() {
+    use zune_core::colorspace::ColorSpace;
+    let s = Synth::grey(13, 17);
+    let c = Synth { width: 13, height: 17, comps: vec![(1, 1), (1, 1), (1, 1)], qt0: 8, dc_cat: 4 };
+    let mut inputs: Vec<Vec<u8>> = Vec::new();
+    // First block row coded, then nothing; then an APP1 segment and EOI;
+    // then another SOS and EOI.
+    for f in [&s, &c] {
+        inputs.push(f.build(Some(2), false));
+        let mut app = f.build(Some(2), false);
+        seg(&mut app, 0xE1, b"synthetic");
+        app.extend_from_slice(&[0xFF, 0xD9]);
+        inputs.push(app);
+        let mut sos = f.build(Some(2), false);
+        sos.extend_from_slice(&f.sos());
+        sos.extend_from_slice(&[0xFF, 0xD9]);
+        inputs.push(sos);
+        // Every block coded, but no EOI.
+        inputs.push(f.build(None, false));
+    }
+    for b in &inputs {
+        for unsafe_on in [true, false] {
+            for cs in [ColorSpace::Luma, ColorSpace::RGB, ColorSpace::RGBA] {
+                let options =
+                    zune_core::options::DecoderOptions::default().set_use_unsafe(unsafe_on).jpeg_set_out_colorspace(cs);
+                let mut d = JpegDecoder::new_with_options(ZCursor::new(b), options);
+                d.set_refuse_truncated(true);
+                d.decode_headers().unwrap();
+                let mut out = vec![0; d.output_buffer_size().unwrap()];
+                let r = d.decode_into(&mut out).err();
+                assert!(matches!(r, Some(crate::errors::DecodeErrors::Truncated)), "decode_into: {r:?}");
+                let mut d = JpegDecoder::new_with_options(ZCursor::new(b), options);
+                d.set_refuse_truncated(true);
+                let mut n = 0;
+                let r = d.decode_rows(&mut |_| n += 1).err();
+                assert!(matches!(r, Some(crate::errors::DecodeErrors::Truncated)), "decode_rows: {r:?}");
+                assert!(n < 17, "every row handed over");
+            }
+        }
+    }
+    // The same frames with every block coded and EOI are accepted.
+    for f in [&s, &c] {
+        let mut b = f.build(None, false);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        let mut d = JpegDecoder::new(ZCursor::new(&b));
+        d.set_refuse_truncated(true);
+        d.decode().unwrap();
     }
 }

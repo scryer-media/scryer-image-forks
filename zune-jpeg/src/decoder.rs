@@ -163,6 +163,8 @@ pub struct JpegDecoder<T> {
     pub(crate) coeff:    usize, // Solves some weird bug :)
     /// Extended XMP segments
     pub(crate) extended_xmp_segments: Vec<ExtendedXmpSegment>,
+    /// See `set_refuse_truncated`.
+    pub(crate) refuse_truncated: bool,
 }
 
 impl<T> JpegDecoder<T>
@@ -212,6 +214,7 @@ where
             is_mjpeg:          false,
             coeff:             1,
             extended_xmp_segments: vec![],
+            refuse_truncated:  false,
         }
     }
     /// Decode a buffer already in memory
@@ -346,6 +349,30 @@ where
     /// ```
     pub fn set_options(&mut self, options: DecoderOptions) {
         self.options = options;
+    }
+
+    /// Return [`DecodeErrors::Truncated`] instead of `Ok` when the image data
+    /// ends before every pixel is decoded. Off by default: such an image then
+    /// decodes with the part the data did not reach filled (mid grey, opaque
+    /// alpha).
+    ///
+    /// With this on, an image counts as truncated when the input ends before
+    /// the EOI marker, when a scan stops before its last data unit, when a
+    /// component is in no scan (progressive: in no DC scan), or when decoding
+    /// would read past the end of a scan's data. A progressive image whose
+    /// scans are each complete and which ends with EOI is not truncated, even
+    /// if it carries fewer refinement scans than usual.
+    ///
+    /// `decode_rows` stops before handing over any row the data did not
+    /// fully produce, and `decode_into` returns before filling.
+    pub fn set_refuse_truncated(&mut self, yes: bool) {
+        self.refuse_truncated = yes;
+    }
+
+    /// Whether [`set_refuse_truncated`](Self::set_refuse_truncated) is on.
+    #[must_use]
+    pub const fn refuse_truncated(&self) -> bool {
+        self.refuse_truncated
     }
     fn reassemble_extended_xmp(&mut self) {
         if self.extended_xmp_segments.is_empty() {
@@ -834,7 +861,7 @@ where
     ///
     ///
     pub fn decode_into(&mut self, out: &mut [u8]) -> Result<(), DecodeErrors> {
-        self.decode_headers_internal()?;
+        self.decode_headers_internal().map_err(|e| self.refused(e))?;
 
         let expected_size = self.output_buffer_size().unwrap();
 
@@ -849,10 +876,9 @@ where
         let fill = crate::sink::Fill::new(self.options.jpeg_get_out_colorspace());
         let mut sink = crate::sink::Sink::Whole(crate::sink::WholeSink { buf: out, done: 0, fill });
 
-        if self.is_progressive {
-            self.decode_mcu_ycbcr_progressive(&mut sink)?;
-        } else {
-            self.decode_mcu_ycbcr_baseline(&mut sink)?;
+        self.decode_scans(&mut sink)?;
+        if self.refuse_truncated && !sink.complete() {
+            return Err(DecodeErrors::Truncated);
         }
         // Rows the stream did not reach (it ended, or a marker stopped it,
         // before the last row) get the fill pixel, so `Ok` means every byte
@@ -868,8 +894,11 @@ where
     /// On `Ok` exactly `height` rows were delivered, with the same bytes
     /// `decode_into` writes, including the fill rows (mid grey, opaque
     /// alpha) of a stream that ends early.
+    /// With [`set_refuse_truncated`](Self::set_refuse_truncated) on, a stream
+    /// that ends early gives `Err(DecodeErrors::Truncated)` and no fill rows;
+    /// the rows handed over before it were fully decoded.
     pub fn decode_rows(&mut self, each_row: &mut dyn FnMut(&[u8])) -> Result<(), DecodeErrors> {
-        self.decode_headers_internal()?;
+        self.decode_headers_internal().map_err(|e| self.refused(e))?;
         let (width, height) = self.dimensions().ok_or(DecodeErrors::FormatStatic("no frame"))?;
         let colorspace = self.options.jpeg_get_out_colorspace();
         let row_bytes = width * colorspace.num_components();
@@ -880,16 +909,44 @@ where
             fill: crate::sink::Fill::new(colorspace),
             f: each_row
         });
-        if self.is_progressive {
-            self.decode_mcu_ycbcr_progressive(&mut sink)?;
-        } else {
-            self.decode_mcu_ycbcr_baseline(&mut sink)?;
+        self.decode_scans(&mut sink)?;
+        if self.refuse_truncated && !sink.complete() {
+            return Err(DecodeErrors::Truncated);
         }
         // Rows the stream did not reach (it ended, or a marker stopped it,
         // before the last row) are handed over as fill rows, so `Ok` always
         // means `height` rows.
         sink.finish();
         Ok(())
+    }
+
+    /// Decode every scan into `sink`. With truncated images refused, an
+    /// error from data running out is `Truncated`.
+    fn decode_scans(&mut self, sink: &mut crate::sink::Sink<'_>) -> Result<(), DecodeErrors> {
+        let r = if self.is_progressive {
+            self.decode_mcu_ycbcr_progressive(sink)
+        } else {
+            self.decode_mcu_ycbcr_baseline(sink)
+        };
+        r.map_err(|e| self.refused(e))
+    }
+
+    /// With truncated images refused, an error raised because the input ran
+    /// out (`ExhaustedData`, a read past its end, or any error once the whole
+    /// input is read) is `Truncated`.
+    #[cold]
+    fn refused(&mut self, e: DecodeErrors) -> DecodeErrors {
+        if self.refuse_truncated
+            && (matches!(
+                e,
+                DecodeErrors::ExhaustedData
+                    | DecodeErrors::IoErrors(zune_core::bytestream::ZByteIoError::NotEnoughBytes(..))
+            ) || matches!(self.stream.eof(), Ok(true)))
+        {
+            DecodeErrors::Truncated
+        } else {
+            e
+        }
     }
 
     /// Read only headers from a jpeg image buffer
@@ -912,7 +969,7 @@ where
     /// # Errors
     /// See DecodeErrors enum for list of possible errors during decoding
     pub fn decode_headers(&mut self) -> Result<(), DecodeErrors> {
-        self.decode_headers_internal()?;
+        self.decode_headers_internal().map_err(|e| self.refused(e))?;
         Ok(())
     }
     /// Create a new decoder with the specified options to be used for decoding

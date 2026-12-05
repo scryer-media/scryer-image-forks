@@ -50,7 +50,13 @@ pub enum DecodeErrors {
     /// Too small output for size
     TooSmallOutput(usize, usize),
 
-    IoErrors(ZByteIoError)
+    IoErrors(ZByteIoError),
+    /// The entropy-coded data ended before every pixel was decoded: the
+    /// stream stopped early, a scan stopped before its last MCU, or decoding
+    /// would have read past the data. Only returned when
+    /// [`JpegDecoder::set_refuse_truncated`](crate::JpegDecoder::set_refuse_truncated)
+    /// is on; otherwise such images decode with the missing part filled.
+    Truncated
 }
 
 #[cfg(feature = "std")]
@@ -98,6 +104,7 @@ impl Debug for DecodeErrors {
             ),
             Self::TooSmallOutput(expected, found) => write!(f, "Too small output, expected buffer with at least {expected} bytes but got one with {found} bytes"),
             Self::IoErrors(error)=>write!(f,"I/O errors {error:?}"),
+            Self::Truncated => write!(f, "Image data ends before the last pixel"),
         }
     }
 }

@@ -143,6 +143,14 @@ pub(crate) struct BitStream {
     /// Direct-window decoding is allowed: the unsafe-enabled build and the
     /// decoder's `use_unsafe` option (see `set_fast`).
     fast_on:                 bool,
+    /// Zero bits put into the buffer in place of data (past a marker, past
+    /// EOI, or past the end of the input) since the last `reset`. They are
+    /// the newest bits, so more of them than `bits_left` means some were
+    /// decoded.
+    pad:                     u32,
+    /// Sticky: decoding read synthesized bits, or a scan stopped before its
+    /// last data unit.
+    pub(crate) cut:          bool,
 }
 
 /// Direct-window decoding needs the unsafe-enabled build.
@@ -303,6 +311,8 @@ impl BitStream {
             fmark_from:          1,
             fmark:               0,
             fast_on:             false,
+            pad:                 0,
+            cut:                 false,
         }
     }
 
@@ -328,6 +338,8 @@ impl BitStream {
             fmark_from:          1,
             fmark:               0,
             fast_on:             false,
+            pad:                 0,
+            cut:                 false,
         }
     }
 
@@ -351,7 +363,12 @@ impl BitStream {
         macro_rules! refill {
             ($buffer:expr,$byte:expr,$bits_left:expr) => {
                 // read a byte from the stream
+                // past the end, the byte read is a zero in place of data
+                let past = reader.eof()?;
                 $byte = u64::from(reader.read_u8());
+                if past {
+                    self.pad = self.pad.saturating_add(8);
+                }
                 self.overread_by += usize::from(reader.eof()?);
                 // append to the buffer
                 // JPEG is a MSB type buffer so that means we append this
@@ -390,6 +407,7 @@ impl BitStream {
                                 // removes some panics
                                 self.buffer <<= 8;
                                 self.bits_left += 8;
+                                self.pad = self.pad.saturating_add(8);
                                 self.aligned_buffer = self.buffer << (64 - self.bits_left);
                             }
 
@@ -409,6 +427,7 @@ impl BitStream {
                 // fill with zeroes
                 self.buffer <<= 32;
                 self.bits_left += 32;
+                self.pad = self.pad.saturating_add(32);
                 self.aligned_buffer = self.buffer << (64 - self.bits_left);
                 return Ok(true);
             }
@@ -1274,6 +1293,40 @@ impl BitStream {
         self.fast_on = FAST && on;
     }
 
+    /// Decoding has read zero bits put in place of data, or a scan stopped
+    /// before its last data unit, at any point so far.
+    pub(crate) fn truncated(&self) -> bool {
+        self.cut || self.pad > u32::from(self.bits_left)
+    }
+
+    /// The error for a decode that stopped at `e` while refusing truncated
+    /// images: `Truncated` when the scan's data had run out (the input
+    /// ended, a marker or EOI was reached, or zero bits in place of data
+    /// were read), otherwise `e`.
+    #[cold]
+    pub(crate) fn refusal(&self, e: DecodeErrors) -> DecodeErrors {
+        if matches!(e, DecodeErrors::ExhaustedData)
+            || self.overread_by > 0
+            || self.marker.is_some()
+            || self.seen_eoi
+            || self.truncated()
+        {
+            DecodeErrors::Truncated
+        } else {
+            e
+        }
+    }
+
+    /// `refusal(e)` when `refuse`, otherwise `e`.
+    #[cold]
+    pub(crate) fn refusal_if(&self, refuse: bool, e: DecodeErrors) -> DecodeErrors {
+        if refuse {
+            self.refusal(e)
+        } else {
+            e
+        }
+    }
+
     /// Reset the stream if we have a restart marker
     ///
     /// Restart markers indicate drop those bits in the stream and zero out
@@ -1281,6 +1334,8 @@ impl BitStream {
     #[cold]
     pub fn reset(&mut self) {
         debug_assert!(self.fwin.is_null());
+        self.cut |= self.pad > u32::from(self.bits_left);
+        self.pad = 0;
         self.bits_left = 0;
         self.marker = None;
         self.buffer = 0;
