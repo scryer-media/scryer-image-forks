@@ -43,6 +43,8 @@ const PROGRESSIVE: &[(&str, &[u8])] = &[
 /// 48x40 sequential with one scan per component.
 const MULTISCAN: (&str, &[u8]) = fixture!("c420_multiscan");
 const RESTART: &[(&str, &[u8])] = &[fixture!("grey_rst"), fixture!("c420_rst"), fixture!("c420_prog_rst")];
+/// 64x48 4:2:0 baseline: three MCU rows of 16.
+const C420_64X48: (&str, &[u8]) = fixture!("c420_64x48");
 /// 8x8 frames: one MCU of data.
 const ONE_MCU: &[(&str, &[u8])] = &[fixture!("grey_8x8"), fixture!("c420_8x8"), fixture!("c420_prog_8x8")];
 
@@ -290,4 +292,37 @@ fn without_refusal_cut_images_still_fill() {
             assert_eq!(got, whole, "{what}");
         }
     }
+}
+
+
+/// Cut at every byte of the data, `decode_rows` hands over only rows that
+/// match the complete image: an MCU row's lower rows are upsampled with the
+/// next MCU row's chroma, so they wait until that row decodes.
+#[test]
+fn rows_handed_over_before_any_cut_are_the_complete_images_rows() {
+    let (name, b) = C420_64X48;
+    let s = scans(b);
+    assert_eq!(s.len(), 1);
+    let (_, start, end) = s[0];
+    for cut in start..end {
+        let how = format!("cut at {cut} of {start}..{end}");
+        assert_refused(name, &format!("{how}, no EOI"), &b[..cut], Some(b));
+        assert_refused(name, &format!("{how}, then EOI"), &with_eoi(&b[..cut]), Some(b));
+    }
+}
+
+/// A stream missing only EOI is refused before its last MCU row is handed
+/// over.
+#[test]
+fn a_stream_missing_only_eoi_hands_over_no_last_mcu_row() {
+    let (name, b) = C420_64X48;
+    assert_eq!(b[b.len() - 2..], [0xFF, 0xD9]);
+    let cut = &b[..b.len() - 2];
+    assert_refused(name, "no EOI", cut, Some(b));
+    for o in ways() {
+        let (got, _) = rows(cut, o, true);
+        let row_bytes = 64 * o.jpeg_get_out_colorspace().num_components();
+        assert!(got.len() <= 32 * row_bytes, "{}: {} rows handed over", label(name, "no EOI", o), got.len() / row_bytes);
+    }
+    assert_accepted(name, "complete", b);
 }

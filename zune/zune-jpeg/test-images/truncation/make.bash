@@ -27,6 +27,7 @@ pattern() {
 }
 pattern "$tmp/rgb.ppm" "$tmp/grey.pgm" 48 40
 pattern "$tmp/rgb8.ppm" "$tmp/grey8.pgm" 8 8
+pattern "$tmp/rgb64.ppm" "$tmp/grey64.pgm" 64 48
 
 # Sequential: one scan per component, each over the whole frame.
 cat > "$tmp/seq.scans" <<'S'
@@ -51,3 +52,5 @@ cjpeg -quality 90 -progressive -sample 2x2 -restart 2B "$tmp/rgb.ppm" > c420_pro
 cjpeg -quality 90 -grayscale "$tmp/grey8.pgm" > grey_8x8.jpg
 cjpeg -quality 90 -sample 2x2 "$tmp/rgb8.ppm" > c420_8x8.jpg
 cjpeg -quality 90 -progressive -sample 2x2 "$tmp/rgb8.ppm" > c420_prog_8x8.jpg
+# 64x48 4:2:0: three MCU rows, for cuts in every byte of the data.
+cjpeg -quality 90 -sample 2x2 "$tmp/rgb64.ppm" > c420_64x48.jpg

@@ -896,7 +896,11 @@ where
     /// alpha) of a stream that ends early.
     /// With [`set_refuse_truncated`](Self::set_refuse_truncated) on, a stream
     /// that ends early gives `Err(DecodeErrors::Truncated)` and no fill rows;
-    /// the rows handed over before it were fully decoded.
+    /// the rows handed over before it were fully decoded. Each MCU row's
+    /// rows are then held until the next MCU row decodes without running out
+    /// of data, and the last MCU row's until the decode succeeds, so the
+    /// output of one more MCU row (`width * components` bytes per row) is
+    /// held at a time.
     pub fn decode_rows(&mut self, each_row: &mut dyn FnMut(&[u8])) -> Result<(), DecodeErrors> {
         self.decode_headers_internal().map_err(|e| self.refused(e))?;
         let (width, height) = self.dimensions().ok_or(DecodeErrors::FormatStatic("no frame"))?;
@@ -907,9 +911,14 @@ where
             row_bytes,
             rows_left: height,
             fill: crate::sink::Fill::new(colorspace),
-            f: each_row
+            f: each_row,
+            held: self.refuse_truncated.then(Vec::new)
         });
         self.decode_scans(&mut sink)?;
+        if let crate::sink::Sink::Rows(r) = &mut sink {
+            // Every scan decoded and EOI was read: the last rows are final.
+            r.release();
+        }
         if self.refuse_truncated && !sink.complete() {
             return Err(DecodeErrors::Truncated);
         }

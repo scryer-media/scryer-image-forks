@@ -58,6 +58,34 @@ pub(crate) struct RowSink<'a> {
     pub(crate) rows_left: usize,
     pub(crate) fill: Fill,
     pub(crate) f: &'a mut dyn FnMut(&[u8]),
+    /// With truncated images refused: the rows of the last MCU row
+    /// processed, held until the next MCU row decodes without running out
+    /// of data (or the whole decode succeeds), since the upsampling of an
+    /// MCU row's lower rows reads the next MCU row. `None` hands rows over
+    /// as soon as they are written.
+    pub(crate) held: Option<Vec<u8>>,
+}
+
+impl RowSink<'_> {
+    /// Hand over the held rows: the data after them decoded.
+    pub(crate) fn release(&mut self) {
+        if let Some(held) = &mut self.held {
+            if self.row_bytes > 0 {
+                for row in held.chunks_exact(self.row_bytes) {
+                    (self.f)(row);
+                }
+            }
+            held.clear();
+        }
+    }
+
+    /// Hand over `row`, or hold it.
+    fn emit(&mut self, row: &[u8]) {
+        match &mut self.held {
+            Some(held) => held.extend_from_slice(row),
+            None => (self.f)(row),
+        }
+    }
 }
 
 impl Sink<'_> {
@@ -78,6 +106,7 @@ impl Sink<'_> {
                 w.done = w.buf.len();
             }
             Sink::Rows(r) => {
+                r.release();
                 if r.rows_left == 0 {
                     return;
                 }
@@ -136,26 +165,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 r
             }
             Sink::Rows(r) => {
-                if self.fused != 0 {
-                    // The fused paths hand each row over as it is written.
-                    if r.window.len() < r.row_bytes {
-                        r.window = vec![0; r.row_bytes];
-                    }
-                    let mut written = 0;
-                    self.post_process(
-                        &mut r.window,
-                        i,
-                        mcu_height,
-                        width,
-                        padded_width,
-                        &mut written,
-                        upsampler_scratch_space,
-                        Some((&mut *r.f, r.rows_left))
-                    )?;
-                    r.rows_left -= written / r.row_bytes;
-                    *pixels_written += written;
-                    return Ok(());
-                }
+                // This MCU row decoded, so the rows of the one before it are
+                // final.
+                r.release();
                 let v = match self.info.sample_ratio {
                     SampleRatios::Generic(_, v) => v.max(self.v_max),
                     _ => self.v_max
@@ -167,6 +179,39 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     c.sample_ratio == SampleRatios::HV || c.sample_ratio == SampleRatios::V
                 });
                 let rows = (8 + usize::from(held_back)) * self.coeff.max(1) * v.max(1);
+                if let Some(held) = &mut r.held {
+                    // Sized once to what one MCU row writes, so it never
+                    // grows by doubling past it.
+                    held.reserve_exact(r.rows_left.min(rows) * r.row_bytes);
+                }
+                if self.fused != 0 {
+                    // The fused paths hand each row over as it is written.
+                    if r.window.len() < r.row_bytes {
+                        r.window = vec![0; r.row_bytes];
+                    }
+                    let mut written = 0;
+                    let rows_left = r.rows_left;
+                    let deferring = r.held.is_some();
+                    let mut hold = |row: &[u8]| {
+                        if let Some(held) = &mut r.held {
+                            held.extend_from_slice(row);
+                        }
+                    };
+                    let to: &mut dyn FnMut(&[u8]) = if deferring { &mut hold } else { &mut *r.f };
+                    self.post_process(
+                        &mut r.window,
+                        i,
+                        mcu_height,
+                        width,
+                        padded_width,
+                        &mut written,
+                        upsampler_scratch_space,
+                        Some((to, rows_left))
+                    )?;
+                    r.rows_left -= written / r.row_bytes;
+                    *pixels_written += written;
+                    return Ok(());
+                }
                 if r.window.len() < rows * r.row_bytes {
                     r.window = vec![0; rows * r.row_bytes];
                 }
@@ -182,9 +227,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     upsampler_scratch_space,
                     None
                 )?;
-                for row in r.window[..written].chunks_exact(r.row_bytes) {
-                    (r.f)(row);
+                let window = core::mem::take(&mut r.window);
+                for row in window[..written].chunks_exact(r.row_bytes) {
+                    r.emit(row);
                 }
+                r.window = window;
                 r.rows_left -= written / r.row_bytes;
                 *pixels_written += written;
                 Ok(())
